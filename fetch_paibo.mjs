@@ -176,6 +176,41 @@ async function get(url, opt = {}) {
 }
 const sleep = ms => new Promise(res => setTimeout(res, ms));
 
+/* fetch 在网络层炸掉时 Node 只给一句 "fetch failed"，真死因藏在 e.cause 里
+   （DNS 没解出来 / 连接被重置 / 连不上）。12-12 那拍就卡在这：日志里只有四个字，
+   分不清是该重试还是该换口。所以把 name + cause 一起印出来。
+   带上 name 是为了认 TimeoutError —— 那才是真超时（AbortSignal.timeout 到 25 秒），
+   和 "fetch failed"（连都没连上）是两种病，修法不一样。
+   ⚠ 只取 code、绝不整串抄 cause.message：那句原文长这样
+     「getaddrinfo EAI_AGAIN pcw-api.iqiyi.com」—— 而 msg 会进 paibo.json、被 index.html 原样印到
+     公开页面上，取数口的域名就这么漏到界面上了。所以域名/地址一律抹平，只留 EAI_AGAIN 这种代号。 */
+const HOSTISH = /\b[a-z0-9][a-z0-9.-]*\.[a-z]{2,}\b/gi;
+const ADDR = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g;
+export function errNote(e) {
+  const c = e && e.cause;
+  /* cause 是字符串的那些库（有些 DNS/TLS 包装直接 throw 一句串）不能整条丢掉，
+     所以先认它，再退到 code / message / name。走的是同一个洗域名的下游。 */
+  const raw = typeof c === 'string' ? c : (c && (c.code || c.message || c.name));
+  const why = raw ? String(raw).replace(HOSTISH, '〈host〉').replace(ADDR, '〈addr〉') : '';
+  return `${(e && e.name) || 'Error'}: ${(e && e.message) || e}${why ? ' · ' + why : ''}`;
+}
+
+/* 只重敲「连都没连上」这一种。站点真回了话、回的是错误码或空壳，那是它自己的口径，
+   重敲一遍不会变，只会白花钱（爱奇艺档期那一路一条一个请求，池子九十多条）。
+   TypeError = undici 的 fetch failed；TimeoutError / 别的错都不重敲。 */
+export async function getRetry(url, opt = {}, tries = 2) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await get(url, opt); }
+    catch (e) {
+      last = e;
+      if (!(e instanceof TypeError)) break;
+      if (i + 1 < tries) await sleep(2000);
+    }
+  }
+  throw last;
+}
+
 /* 拿不到数就返回 {ok:false,msg}，main 里据此保住上一轮的池子。
    绝不因为「这一家今天抖了一下」就把整家印成 0 条 —— 那在 diff 里会长成「今天撤了 36 部」。 */
 
@@ -1267,7 +1302,12 @@ async function fetchIQ() {
   for (let p = 1; p <= 3; p++) {
     const u = 'https://pcw-api.iqiyi.com/search/recommend/list?channel_id=2&mode=11&ret_num=48'
       + `&page_id=${p}&market_release_date_level=%E5%8D%B3%E5%B0%86%E4%B8%8A%E7%BA%BF&is_force_old=0`;
-    const r = await get(u, { headers: { 'user-agent': UA, 'referer': 'https://www.iqiyi.com/' } });
+    /* ⚠ 这一发以前是裸 get()：整家的成败全押在它身上。C 路（预约数）、D 路（档期 92 发）
+       每一发外面都包了 try，单发炸掉只丢那一格；只有 A 路一炸，fetchIQ 整个抛出去，
+       97 条一起记成「本轮没取到」——黄条挂四个小时，而池子里那些条目的档期停在上一拍。
+       所以给它重试。仍拿不全就照旧抛：宁可印「留的是上一批」，也不能只拿两页去算 diff ——
+       第 3 页独有的那些条会被当成「今天从池子里没了」，那就是一条假的撤档记录。 */
+    const r = await getRetry(u, { headers: { 'user-agent': UA, 'referer': 'https://www.iqiyi.com/' } });
     let j; try { j = JSON.parse(r.body); } catch (e) { continue; }
     const list = ((j || {}).data || {}).list;
     if (!Array.isArray(list) || !list.length) break;
@@ -1499,7 +1539,7 @@ export function mergeDay(cur, fresh, at, counts) {
 }
 
 export async function collectAll(prevItems, prevOff) {
-  const one = async (k, fn) => { try { return [k, await fn()]; } catch (e) { return [k, { ok: false, msg: k + ' 取数异常：' + e.message }]; } };
+  const one = async (k, fn) => { try { return [k, await fn()]; } catch (e) { return [k, { ok: false, msg: k + ' 取数异常：' + errNote(e) }]; } };
   const rs = await Promise.all([one('qq', () => fetchQQ(prevItems)), one('yk', () => fetchYK(prevItems)), one('mg', () => fetchMG(prevItems, prevOff)), one('iq', fetchIQ)]);
   return Object.fromEntries(rs);
 }
